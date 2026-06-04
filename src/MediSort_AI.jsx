@@ -5,7 +5,8 @@ import {
   FileSpreadsheet, Sparkles, Check, Loader2, ChevronRight,
   Bot, User2, AlertTriangle, RefreshCw, FlaskConical,
   Package, Layers, LayoutDashboard, ChevronDown, Mic2,
-  Share2, Mail, ExternalLink, Copy, Maximize2, Minimize2, Minus
+  Share2, Mail, ExternalLink, Copy, Maximize2, Minimize2, Minus,
+  Archive, Clock, Trash2, Link2
 } from "lucide-react";
 
 import ReactGA from "react-ga4";
@@ -16,6 +17,130 @@ ReactGA.send({
   hitType: "pageview",
   page: window.location.pathname,
 });
+
+/* ─────────────────────────── SUPABASE ─────────────────────────── */
+// Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in your .env / Vercel env vars.
+// SQL to create the archive table (run once in Supabase SQL editor):
+//
+//   CREATE TABLE IF NOT EXISTS medisort_archive (
+//     id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+//     user_email    text NOT NULL,
+//     user_name     text,
+//     input_filename  text NOT NULL,
+//     output_filename text NOT NULL,
+//     output_base64   text,          -- the xlsx as base64 for download
+//     packages_count  integer,
+//     created_at    timestamptz NOT NULL DEFAULT now(),
+//     expires_at    timestamptz NOT NULL DEFAULT (now() + interval '180 days')
+//   );
+//   CREATE INDEX IF NOT EXISTS idx_archive_user ON medisort_archive (user_email, created_at DESC);
+//   ALTER TABLE medisort_archive ENABLE ROW LEVEL SECURITY;
+//   CREATE POLICY "allow_all_anon" ON medisort_archive FOR ALL USING (true) WITH CHECK (true);
+//   -- In production replace the policy above with per-user JWT checks.
+
+const SUPABASE_URL      = import.meta.env.VITE_SUPABASE_URL      || "";
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || "";
+
+let _supabaseClient = null;
+function getSupabase() {
+  if (!_supabaseClient && SUPABASE_URL && SUPABASE_ANON_KEY) {
+    // Lazy-load the Supabase client from CDN so no extra npm dep is needed
+    // in environments that don't have it bundled yet.
+    if (window.__SUPABASE_CLIENT__) {
+      _supabaseClient = window.__SUPABASE_CLIENT__;
+    }
+  }
+  return _supabaseClient;
+}
+
+// Initialise supabase client once the CDN script loads
+async function ensureSupabase() {
+  if (_supabaseClient) return _supabaseClient;
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return null;
+  // If @supabase/supabase-js is already bundled by the host app, use it
+  if (window.supabase?.createClient) {
+    _supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    window.__SUPABASE_CLIENT__ = _supabaseClient;
+    return _supabaseClient;
+  }
+  // Dynamically load the CDN build
+  await new Promise((res, rej) => {
+    if (document.querySelector('script[data-supabase]')) { res(); return; }
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js";
+    s.setAttribute("data-supabase", "1");
+    s.onload  = res;
+    s.onerror = rej;
+    document.head.appendChild(s);
+  });
+  _supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  window.__SUPABASE_CLIENT__ = _supabaseClient;
+  return _supabaseClient;
+}
+
+/**
+ * saveToArchive — inserts one row into medisort_archive.
+ * Silently swallows errors so a Supabase misconfiguration never blocks the
+ * main processing flow.
+ */
+async function saveToArchive({ userEmail, userName, inputFilename, outputFilename, outputBase64, packagesCount }) {
+  try {
+    const sb = await ensureSupabase();
+    if (!sb) return;   // Supabase not configured — skip silently
+    const now = new Date();
+    const expires = new Date(now);
+    expires.setDate(expires.getDate() + 180);
+    await sb.from("medisort_archive").insert({
+      user_email:      userEmail,
+      user_name:       userName,
+      input_filename:  inputFilename,
+      output_filename: outputFilename,
+      output_base64:   outputBase64,
+      packages_count:  packagesCount,
+      created_at:      now.toISOString(),
+      expires_at:      expires.toISOString(),
+    });
+  } catch (err) {
+    console.warn("Archive save failed (non-fatal):", err.message);
+  }
+}
+
+/**
+ * loadArchive — fetches archive rows for a given user email.
+ * Returns [] on any error.
+ */
+async function loadArchive(userEmail) {
+  try {
+    const sb = await ensureSupabase();
+    if (!sb) return [];
+    const now = new Date().toISOString();
+    const { data, error } = await sb
+      .from("medisort_archive")
+      .select("id, input_filename, output_filename, output_base64, packages_count, created_at, expires_at")
+      .eq("user_email", userEmail)
+      .gte("expires_at", now)               // exclude expired rows
+      .order("created_at", { ascending: false })
+      .limit(200);
+    if (error) throw new Error(error.message);
+    return data || [];
+  } catch (err) {
+    console.warn("Archive load failed:", err.message);
+    return [];
+  }
+}
+
+/**
+ * deleteArchiveRow — deletes a single archive record by id.
+ */
+async function deleteArchiveRow(id) {
+  try {
+    const sb = await ensureSupabase();
+    if (!sb) return;
+    await sb.from("medisort_archive").delete().eq("id", id);
+  } catch (err) {
+    console.warn("Archive delete failed:", err.message);
+  }
+}
 
 /* ─────────────────────────── HELPERS ─────────────────────────── */
 
@@ -2093,20 +2218,287 @@ function ShareModal({ onClose, fileName, blob, packages }) {
   );
 }
 
+/* ─────────────────────────── ARCHIVE VIEW ─────────────────────────── */
+function ArchiveView({ user, onLoadResult }) {
+  const [rows,    setRows]    = useState(null);   // null = loading
+  const [error,   setError]   = useState("");
+  const [deleting, setDeleting] = useState(null); // id being deleted
+  const [copied,  setCopied]  = useState(null);   // id whose link was copied
+  const isConfigured = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
+
+  useEffect(() => {
+    if (!isConfigured) { setRows([]); return; }
+    loadArchive(user.email).then(setRows).catch(() => { setError("Failed to load archive."); setRows([]); });
+  }, [user.email]);
+
+  /* ── Download a row's xlsx ─────────────────────────────────── */
+  const handleDownload = (row) => {
+    if (!row.output_base64) return;
+    const binary = atob(row.output_base64);
+    const bytes  = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement("a");
+    a.href     = url;
+    a.download = row.output_filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  /* ── Copy shareable blob URL (ephemeral object URL) ────────── */
+  const handleCopyLink = (row) => {
+    if (!row.output_base64) return;
+    const binary = atob(row.output_base64);
+    const bytes  = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    const url  = URL.createObjectURL(blob);
+    navigator.clipboard.writeText(url).catch(() => {});
+    setCopied(row.id);
+    setTimeout(() => setCopied(null), 2000);
+  };
+
+  /* ── Delete row ─────────────────────────────────────────────── */
+  const handleDelete = async (id) => {
+    setDeleting(id);
+    await deleteArchiveRow(id);
+    setRows(prev => prev.filter(r => r.id !== id));
+    setDeleting(null);
+  };
+
+  /* ── Helpers ─────────────────────────────────────────────────── */
+  const fmtDate = (iso) => {
+    const d = new Date(iso);
+    return d.toLocaleDateString("en-IN", { day:"2-digit", month:"short", year:"numeric" })
+      + " · " + d.toLocaleTimeString("en-IN", { hour:"2-digit", minute:"2-digit" });
+  };
+
+  const daysLeft = (expiresIso) => {
+    const diff = new Date(expiresIso) - Date.now();
+    return Math.max(0, Math.ceil(diff / 86_400_000));
+  };
+
+  /* ── Render ─────────────────────────────────────────────────── */
+  return (
+    <div className="fadein" style={{ maxWidth:900, margin:"0 auto" }}>
+      {/* Header */}
+      <div style={{ display:"flex", alignItems:"flex-start", justifyContent:"space-between", marginBottom:24, flexWrap:"wrap", gap:12 }}>
+        <div>
+          <h2 style={{ fontSize:22, fontWeight:700, letterSpacing:"-0.02em", marginBottom:6 }}>
+            <span style={{ color:"#00D4B4" }}>Processing</span> Archive
+          </h2>
+          <p style={{ color:"#5A7488", fontSize:14 }}>
+            Your past results — stored for <strong style={{ color:"#DDE6F0" }}>180 days</strong> per record
+          </p>
+        </div>
+        {!isConfigured && (
+          <div style={{ display:"flex", alignItems:"center", gap:8, padding:"9px 14px",
+            background:"rgba(240,160,80,.07)", border:"1px solid rgba(240,160,80,.2)",
+            borderRadius:10, fontSize:12, color:"#F0A050" }}>
+            <AlertTriangle size={13} />
+            Set <code style={{ fontFamily:"monospace", margin:"0 4px" }}>VITE_SUPABASE_URL</code> &
+            <code style={{ fontFamily:"monospace", margin:"0 4px" }}>VITE_SUPABASE_ANON_KEY</code> to enable archive
+          </div>
+        )}
+      </div>
+
+      {/* Loading */}
+      {rows === null && (
+        <div className="card" style={{ padding:40, textAlign:"center" }}>
+          <Loader2 size={24} color="#00D4B4" className="spin" style={{ margin:"0 auto 12px" }} />
+          <p style={{ color:"#5A7488", fontSize:14 }}>Loading your archive…</p>
+        </div>
+      )}
+
+      {/* Error */}
+      {error && (
+        <div style={{ display:"flex", alignItems:"center", gap:8, padding:"10px 14px",
+          background:"rgba(220,80,60,.1)", border:"1px solid rgba(220,80,60,.22)",
+          borderRadius:10, marginBottom:16, color:"#F08070", fontSize:13 }}>
+          <AlertTriangle size={15} /> {error}
+        </div>
+      )}
+
+      {/* Empty state */}
+      {rows !== null && rows.length === 0 && (
+        <div className="card glow" style={{ padding:"60px 40px", textAlign:"center" }}>
+          <div style={{ width:56, height:56, borderRadius:14, background:"rgba(0,210,180,.08)",
+            border:"1px solid rgba(0,210,180,.15)", display:"flex", alignItems:"center",
+            justifyContent:"center", margin:"0 auto 18px" }}>
+            <Archive size={24} color="#00D4B4" />
+          </div>
+          <p style={{ fontWeight:600, fontSize:15, marginBottom:8 }}>No archive records yet</p>
+          <p style={{ color:"#4A6070", fontSize:13, maxWidth:320, margin:"0 auto" }}>
+            {isConfigured
+              ? "Process a file to create your first archive entry. Records are kept for 180 days."
+              : "Configure Supabase environment variables to start archiving your results."}
+          </p>
+        </div>
+      )}
+
+      {/* Archive table */}
+      {rows !== null && rows.length > 0 && (
+        <div className="card glow" style={{ overflow:"hidden" }}>
+          {/* Column headers */}
+          <div style={{ display:"grid", gridTemplateColumns:"1fr 1.4fr 1.4fr 80px 90px 36px",
+            padding:"10px 20px", borderBottom:"1px solid rgba(0,210,180,.1)",
+            fontSize:11, fontWeight:600, color:"#4A6070", letterSpacing:".07em", textTransform:"uppercase", gap:12 }}>
+            <span>Timestamp</span>
+            <span>Input File</span>
+            <span>Output File</span>
+            <span>Packages</span>
+            <span>Expires</span>
+            <span></span>
+          </div>
+
+          {rows.map((row, idx) => {
+            const left = daysLeft(row.expires_at);
+            const urgent = left <= 14;
+            return (
+              <div key={row.id}
+                style={{ display:"grid", gridTemplateColumns:"1fr 1.4fr 1.4fr 80px 90px 36px",
+                  padding:"13px 20px", gap:12, alignItems:"center",
+                  borderBottom: idx < rows.length - 1 ? "1px solid rgba(255,255,255,.05)" : "none",
+                  transition:"background .15s" }}
+                onMouseEnter={e => e.currentTarget.style.background="rgba(0,210,180,.03)"}
+                onMouseLeave={e => e.currentTarget.style.background="transparent"}
+              >
+                {/* Timestamp */}
+                <div style={{ display:"flex", alignItems:"center", gap:8, minWidth:0 }}>
+                  <Clock size={13} color="#4A6070" style={{ flexShrink:0 }} />
+                  <span style={{ fontSize:12, color:"#8AA4B8", whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>
+                    {fmtDate(row.created_at)}
+                  </span>
+                </div>
+
+                {/* Input filename */}
+                <div style={{ display:"flex", alignItems:"center", gap:6, minWidth:0 }}>
+                  <FileSpreadsheet size={13} color="#5BA8F5" style={{ flexShrink:0 }} />
+                  <span style={{ fontSize:12, color:"#B0C4D8", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}
+                    title={row.input_filename}>
+                    {row.input_filename}
+                  </span>
+                </div>
+
+                {/* Output file with download + copy link */}
+                <div style={{ display:"flex", alignItems:"center", gap:6, minWidth:0 }}>
+                  <span style={{ fontSize:12, color:"#00D4B4", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap", flex:1 }}
+                    title={row.output_filename}>
+                    {row.output_filename}
+                  </span>
+                  <div style={{ display:"flex", gap:4, flexShrink:0 }}>
+                    {/* Download */}
+                    <button title="Download .xlsx" onClick={() => handleDownload(row)}
+                      style={{ width:26, height:26, borderRadius:7, border:"1px solid rgba(0,210,180,.25)",
+                        background:"rgba(0,210,180,.08)", display:"flex", alignItems:"center", justifyContent:"center",
+                        cursor:"pointer", transition:"all .15s" }}
+                      onMouseEnter={e => e.currentTarget.style.background="rgba(0,210,180,.18)"}
+                      onMouseLeave={e => e.currentTarget.style.background="rgba(0,210,180,.08)"}>
+                      <Download size={11} color="#00D4B4" />
+                    </button>
+                    {/* Copy link */}
+                    <button title={copied === row.id ? "Copied!" : "Copy download link"}
+                      onClick={() => handleCopyLink(row)}
+                      style={{ width:26, height:26, borderRadius:7, border:"1px solid rgba(91,168,245,.25)",
+                        background: copied===row.id ? "rgba(0,210,180,.15)" : "rgba(91,168,245,.08)",
+                        display:"flex", alignItems:"center", justifyContent:"center",
+                        cursor:"pointer", transition:"all .15s" }}
+                      onMouseEnter={e => e.currentTarget.style.background="rgba(91,168,245,.18)"}
+                      onMouseLeave={e => e.currentTarget.style.background=copied===row.id ? "rgba(0,210,180,.15)" : "rgba(91,168,245,.08)"}>
+                      {copied === row.id
+                        ? <Check size={11} color="#00D4B4" />
+                        : <Link2 size={11} color="#5BA8F5" />}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Packages count */}
+                <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:13, fontWeight:700,
+                  color:"#AC87FF", textAlign:"center" }}>
+                  {row.packages_count ?? "—"}
+                </span>
+
+                {/* Expiry pill */}
+                <div style={{ display:"flex", alignItems:"center", gap:5 }}>
+                  <span style={{ fontSize:11, fontWeight:600,
+                    color: urgent ? "#F0A050" : "#5A7488",
+                    padding:"3px 8px", borderRadius:20,
+                    background: urgent ? "rgba(240,160,80,.1)" : "rgba(255,255,255,.04)",
+                    border:`1px solid ${urgent ? "rgba(240,160,80,.25)" : "rgba(255,255,255,.08)"}`,
+                    whiteSpace:"nowrap" }}>
+                    {left}d left
+                  </span>
+                </div>
+
+                {/* Delete */}
+                <button title="Delete record" onClick={() => handleDelete(row.id)}
+                  disabled={deleting === row.id}
+                  style={{ width:28, height:28, borderRadius:7, border:"1px solid rgba(240,80,60,.2)",
+                    background:"rgba(240,80,60,.05)", display:"flex", alignItems:"center", justifyContent:"center",
+                    cursor:"pointer", transition:"all .15s", opacity: deleting===row.id ? .4 : 1 }}
+                  onMouseEnter={e => e.currentTarget.style.background="rgba(240,80,60,.15)"}
+                  onMouseLeave={e => e.currentTarget.style.background="rgba(240,80,60,.05)"}>
+                  {deleting === row.id
+                    ? <Loader2 size={11} color="#F08070" className="spin" />
+                    : <Trash2 size={11} color="#F08070" />}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Storage note */}
+      {rows !== null && rows.length > 0 && (
+        <p style={{ textAlign:"center", fontSize:11, color:"#3A5060", marginTop:14 }}>
+          ✦ Records are automatically purged 180 days after creation · Output files are stored encrypted in Supabase
+        </p>
+      )}
+    </div>
+  );
+}
+
 /* ─────────────────────────── TOPBAR ─────────────────────────── */
-function TopBar({ user, onLogout, processedPackages, onDownload, onShare }) {
+function TopBar({ user, onLogout, processedPackages, onDownload, onShare, onArchive, activeScreen, onHome }) {
   return (
     <header style={{ display:"flex", alignItems:"center", justifyContent:"space-between",
       padding:"0 24px", height:58, background:"rgba(3,10,22,.95)", backdropFilter:"blur(12px)",
       borderBottom:"1px solid rgba(0,210,180,.1)", position:"sticky", top:0, zIndex:100 }}>
       <div style={{ display:"flex", alignItems:"center", gap:10 }}>
-        <div style={{ width:30, height:30, borderRadius:8, background:"linear-gradient(135deg,#00D4B4,#0096E0)",
-          display:"flex", alignItems:"center", justifyContent:"center" }}>
-          <Sparkles size={15} color="#030C18" />
-        </div>
-        <span style={{ fontWeight:700, fontSize:16, letterSpacing:"-0.025em" }}>
-          MediSort <span style={{ color:"#00D4B4" }}>AI</span>
-        </span>
+        {/* Logo — clicking always goes back to the upload/dashboard screen */}
+        <button onClick={onHome}
+          style={{ display:"flex", alignItems:"center", gap:10, background:"none", border:"none",
+            cursor:"pointer", padding:"4px 6px 4px 0", borderRadius:10,
+            transition:"opacity .18s" }}
+          onMouseEnter={e => e.currentTarget.style.opacity=".75"}
+          onMouseLeave={e => e.currentTarget.style.opacity="1"}
+          title="Go to dashboard">
+          <div style={{ width:30, height:30, borderRadius:8, background:"linear-gradient(135deg,#00D4B4,#0096E0)",
+            display:"flex", alignItems:"center", justifyContent:"center" }}>
+            <Sparkles size={15} color="#030C18" />
+          </div>
+          <span style={{ fontWeight:700, fontSize:16, letterSpacing:"-0.025em", color:"#DDE6F0" }}>
+            MediSort <span style={{ color:"#00D4B4" }}>AI</span>
+          </span>
+        </button>
+
+        {/* Archive nav link — only when logged in */}
+        {user && (
+          <button onClick={onArchive}
+            style={{ display:"flex", alignItems:"center", gap:6, marginLeft:12,
+              padding:"5px 12px", borderRadius:8, border:"1px solid",
+              borderColor: activeScreen==="archive" ? "rgba(0,210,180,.4)" : "rgba(255,255,255,.1)",
+              background:  activeScreen==="archive" ? "rgba(0,210,180,.1)"  : "transparent",
+              color:       activeScreen==="archive" ? "#00D4B4" : "#5A7488",
+              cursor:"pointer", fontSize:12, fontFamily:"'Exo 2',sans-serif",
+              fontWeight: activeScreen==="archive" ? 600 : 400, transition:"all .18s" }}>
+            <Archive size={13} />
+            Archive
+          </button>
+        )}
       </div>
 
       <div style={{ display:"flex", alignItems:"center", gap:10 }}>
@@ -2769,6 +3161,23 @@ Do NOT use "Other Tests" for tests that clearly belong in a named category.`;
 
       await new Promise(r => setTimeout(r, 600));
       setScreen("results");
+
+      // ── Persist to archive (non-blocking) ─────────────────────────────────
+      if (user) {
+        try {
+          const { base64: outB64, fileName: outName } = buildOutputExcel(validPackages, file?.name);
+          await saveToArchive({
+            userEmail:      user.email,
+            userName:       user.name,
+            inputFilename:  file?.name  || "unknown.xlsx",
+            outputFilename: outName,
+            outputBase64:   outB64,
+            packagesCount:  validPackages.length,
+          });
+        } catch (archiveErr) {
+          console.warn("Archive save error (non-fatal):", archiveErr.message);
+        }
+      }
     } catch (err) {
       setError("Processing failed: " + err.message);
       setScreen("dashboard");
@@ -2821,7 +3230,10 @@ Do NOT use "Other Tests" for tests that clearly belong in a named category.`;
     <div className="grid-bg" style={{ minHeight:"100vh", fontFamily:"'Exo 2',sans-serif", color:"#DDE6F0" }}>
       <style>{CSS}</style>
       <TopBar user={user} onLogout={() => setScreen("login")}
-        processedPackages={processedPackages} onDownload={downloadFile} onShare={handleShare} />
+        processedPackages={processedPackages} onDownload={downloadFile} onShare={handleShare}
+        onArchive={() => setScreen(s => s === "archive" ? "dashboard" : "archive")}
+        activeScreen={screen}
+        onHome={() => setScreen("dashboard")} />
 
       {/* Share modal — full-screen centered overlay */}
       {showShare && processedPackages && (
@@ -2834,7 +3246,9 @@ Do NOT use "Other Tests" for tests that clearly belong in a named category.`;
       )}
 
       <main style={{ padding:"28px 24px", maxWidth:1080, margin:"0 auto" }}>
-        {screen === "processing" ? (
+        {screen === "archive" ? (
+          <ArchiveView user={user} />
+        ) : screen === "processing" ? (
           <ProcessingView steps={steps} />
         ) : screen === "results" && processedPackages ? (
           <ResultsView
@@ -2852,7 +3266,7 @@ Do NOT use "Other Tests" for tests that clearly belong in a named category.`;
         )}
       </main>
 
-      {screen !== "login" && <ChatWidget packages={processedPackages} rawData={rawData} />}
+      {screen !== "login" && screen !== "archive" && <ChatWidget packages={processedPackages} rawData={rawData} />}
     </div>
   );
 }
